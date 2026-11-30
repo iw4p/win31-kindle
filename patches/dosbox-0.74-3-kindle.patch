@@ -1,0 +1,476 @@
+diff --color -ruN a/src/gui/sdlmain.cpp b/src/gui/sdlmain.cpp
+--- a/src/gui/sdlmain.cpp	2019-06-26 16:56:44
++++ b/src/gui/sdlmain.cpp	2026-11-30 19:49:45
+@@ -285,6 +285,8 @@
+ bool startup_state_capslock=false;
+ 
+ void GFX_SetTitle(Bit32s cycles,Bits frameskip,bool paused){
++	/* Kindle patch: fixed window title so the Kindle window manager shows us */
++	if (const char* kt = getenv("DOSBOX_WINTITLE")) { SDL_WM_SetCaption(kt,kt); return; }
+ 	char title[200]={0};
+ 	static Bit32s internal_cycles=0;
+ 	static Bits internal_frameskip=0;
+@@ -499,6 +501,38 @@
+ 	}
+ }
+ 
++/* Kindle patch: software rotation for landscape. DOSBox renders into rotbuf
++ * (width x height) and GFX_EndUpdate copies the changed lines into the SDL
++ * surface (height x width) turned 90 degrees. DOSBOX_ROTATE=cw|ccw. */
++static int kindle_rot = -1;            /* 0 off, 1 cw, 2 ccw */
++static Bit8u *kindle_rotbuf = 0;
++static Bitu kindle_rotw = 0, kindle_roth = 0, kindle_rotbpp = 0;
++static int KindleRot() {
++	if (kindle_rot < 0) {
++		const char* r = getenv("DOSBOX_ROTATE");
++		kindle_rot = (r && !strcmp(r, "cw")) ? 1 : (r && !strcmp(r, "ccw")) ? 2 : 0;
++	}
++	return kindle_rot;
++}
++template <typename T> static void KindleRotCopy(const Bit8u* src, Bitu W, Bitu H, Bitu ya, Bitu yb, Bit8u* dst, Bitu dpitch, int dir) {
++	for (Bitu y = ya; y < yb; y++) {
++		const T* s = (const T*)(src + y * W * sizeof(T));
++		if (dir == 1) {               /* cw: (x,y) -> (H-1-y, x) */
++			Bit8u* col = dst + (H - 1 - y) * sizeof(T);
++			for (Bitu x = 0; x < W; x++) *(T*)(col + x * dpitch) = s[x];
++		} else {                      /* ccw: (x,y) -> (y, W-1-x) */
++			Bit8u* col = dst + y * sizeof(T);
++			for (Bitu x = 0; x < W; x++) *(T*)(col + (W - 1 - x) * dpitch) = s[x];
++		}
++	}
++}
++static void KindleRotateTouch(float &fx, float &fy) {
++	float gx = fx, gy = fy;
++	if (KindleRot() == 1) { gx = fy; gy = 1.0f - fx; }
++	else if (KindleRot() == 2) { gx = 1.0f - fy; gy = fx; }
++	fx = gx; fy = gy;
++}
++
+ Bitu GFX_SetSize(Bitu width,Bitu height,Bitu flags,double scalex,double scaley,GFX_CallBack_t callback) {
+ 	if (sdl.updating)
+ 		GFX_EndUpdate( 0 );
+@@ -524,8 +558,11 @@
+ 		if (flags & GFX_CAN_16) bpp=16;
+ 		if (flags & GFX_CAN_32) bpp=32;
+ 		sdl.desktop.type=SCREEN_SURFACE;
+-		sdl.clip.w=width;
+-		sdl.clip.h=height;
++		{
++		/* Kindle patch: rotated surface is height x width */
++		Bitu sw = KindleRot() ? height : width, sh = KindleRot() ? width : height;
++		sdl.clip.w=sw;
++		sdl.clip.h=sh;
+ 		if (sdl.desktop.fullscreen) {
+ 			if (sdl.desktop.full.fixed) {
+ 				sdl.clip.x=(Sint16)((sdl.desktop.full.width-width)/2);
+@@ -536,7 +573,7 @@
+ 				if (sdl.surface == NULL) E_Exit("Could not set fullscreen video mode %ix%i-%i: %s",sdl.desktop.full.width,sdl.desktop.full.height,bpp,SDL_GetError());
+ 			} else {
+ 				sdl.clip.x=0;sdl.clip.y=0;
+-				sdl.surface=SDL_SetVideoMode_Wrap(width,height,bpp,
++				sdl.surface=SDL_SetVideoMode_Wrap(sw,sh,bpp,
+ 					SDL_FULLSCREEN | ((flags & GFX_CAN_RANDOM) ? SDL_SWSURFACE : SDL_HWSURFACE) |
+ 					(sdl.desktop.doublebuf ? SDL_DOUBLEBUF|SDL_ASYNCBLIT  : 0)|SDL_HWPALETTE);
+ 				if (sdl.surface == NULL)
+@@ -544,7 +581,7 @@
+ 			}
+ 		} else {
+ 			sdl.clip.x=0;sdl.clip.y=0;
+-			sdl.surface=SDL_SetVideoMode_Wrap(width,height,bpp,(flags & GFX_CAN_RANDOM) ? SDL_SWSURFACE : SDL_HWSURFACE);
++			sdl.surface=SDL_SetVideoMode_Wrap(sw,sh,bpp,(flags & GFX_CAN_RANDOM) ? SDL_SWSURFACE : SDL_HWSURFACE);
+ #ifdef WIN32
+ 			if (sdl.surface == NULL) {
+ 				SDL_QuitSubSystem(SDL_INIT_VIDEO);
+@@ -566,6 +603,17 @@
+ 			if (sdl.surface == NULL)
+ 				E_Exit("Could not set windowed video mode %ix%i-%i: %s",width,height,bpp,SDL_GetError());
+ 		}
++		if (sdl.surface && KindleRot()) {
++			Bitu need = width * height * sdl.surface->format->BytesPerPixel;
++			if (!kindle_rotbuf || need > kindle_rotw * kindle_roth * kindle_rotbpp) {
++				free(kindle_rotbuf);
++				kindle_rotbuf = (Bit8u*)malloc(need);
++			}
++			memset(kindle_rotbuf, 0, need);
++			kindle_rotw = width; kindle_roth = height;
++			kindle_rotbpp = sdl.surface->format->BytesPerPixel;
++		}
++		}
+ 		if (sdl.surface) {
+ 			switch (sdl.surface->format->BitsPerPixel) {
+ 			case 8:
+@@ -799,6 +847,12 @@
+ 		return false;
+ 	switch (sdl.desktop.type) {
+ 	case SCREEN_SURFACE:
++		if (KindleRot() && kindle_rotbuf) {   /* Kindle patch */
++			pixels = kindle_rotbuf;
++			pitch = kindle_rotw * kindle_rotbpp;
++			sdl.updating = true;
++			return true;
++		}
+ 		if (sdl.blit.surface) {
+ 			if (SDL_MUSTLOCK(sdl.blit.surface) && SDL_LockSurface(sdl.blit.surface))
+ 				return false;
+@@ -858,6 +912,41 @@
+ 	sdl.updating=false;
+ 	switch (sdl.desktop.type) {
+ 	case SCREEN_SURFACE:
++		if (KindleRot() && kindle_rotbuf) {   /* Kindle patch: rotate changed lines */
++			const Bitu W = kindle_rotw, H = kindle_roth;
++			if (SDL_MUSTLOCK(sdl.surface) && SDL_LockSurface(sdl.surface)) break;
++			Bitu rectCount = 0, y = 0, index = 0;
++			Bitu bands[64][2]; Bitu nb = 0;
++			if (changedLines) {
++				while (y < sdl.draw.height) {
++					if (index & 1) {
++						if (nb < 64) { bands[nb][0] = y; bands[nb][1] = y + changedLines[index]; nb++; }
++						else bands[63][1] = y + changedLines[index];
++					}
++					y += changedLines[index];
++					index++;
++				}
++			}
++			for (Bitu i = 0; i < nb; i++) {
++				Bitu ya = bands[i][0], yb = bands[i][1] > H ? H : bands[i][1];
++				if (ya >= yb) continue;
++				Bit8u* dst = (Bit8u*)sdl.surface->pixels;
++				Bitu dp = sdl.surface->pitch;
++				switch (kindle_rotbpp) {
++				case 1: KindleRotCopy<Bit8u>(kindle_rotbuf, W, H, ya, yb, dst, dp, KindleRot()); break;
++				case 2: KindleRotCopy<Bit16u>(kindle_rotbuf, W, H, ya, yb, dst, dp, KindleRot()); break;
++				default: KindleRotCopy<Bit32u>(kindle_rotbuf, W, H, ya, yb, dst, dp, KindleRot()); break;
++				}
++				SDL_Rect *rect = &sdl.updateRects[rectCount++];
++				rect->x = (Sint16)(KindleRot() == 1 ? H - yb : ya);
++				rect->y = 0;
++				rect->w = (Bit16u)(yb - ya);
++				rect->h = (Bit16u)W;
++			}
++			if (SDL_MUSTLOCK(sdl.surface)) SDL_UnlockSurface(sdl.surface);
++			if (rectCount) SDL_UpdateRects(sdl.surface, rectCount, sdl.updateRects);
++			break;
++		}
+ 		if (SDL_MUSTLOCK(sdl.surface)) {
+ 			if (sdl.blit.surface) {
+ 				SDL_UnlockSurface(sdl.blit.surface);
+@@ -1094,6 +1183,7 @@
+ 	sdl.updating=false;
+ 
+ 	GFX_SetIcon();
++	if (const char* kt = getenv("DOSBOX_WINTITLE")) SDL_WM_SetCaption(kt,kt);
+ 
+ 	sdl.desktop.fullscreen=section->Get_bool("fullscreen");
+ 	sdl.wait_on_error=section->Get_bool("waitonerror");
+@@ -1371,7 +1461,151 @@
+ 	}
+ }
+ 
++extern void Mouse_TouchMove(float fx, float fy);
++extern void Mouse_TouchButton(Bit8u button, bool pressed);
++#include <dlfcn.h>
++/* Two Xlib calls, declared by hand: including X11/Xlib.h clashes with DOSBox names */
++typedef unsigned long KXWindow; struct _XDisplay;
++extern "C" int XQueryPointer(_XDisplay*, KXWindow, KXWindow*, KXWindow*, int*, int*, int*, int*, unsigned int*);
++extern "C" int XGetGeometry(_XDisplay*, KXWindow, KXWindow*, int*, int*, unsigned int*, unsigned int*, unsigned int*, unsigned int*);
++/* sdl12-compat scales the picture to the window but clamps mouse coordinates to
++ * the 640x480 surface, so read the raw pointer + window size from SDL2 and undo
++ * the aspect-preserving letterbox ourselves. */
++extern "C" int XMoveResizeWindow(_XDisplay*, KXWindow, int, int, unsigned int, unsigned int);
++extern "C" int XFlush(_XDisplay*);
++extern "C" int XQueryTree(_XDisplay*, KXWindow, KXWindow*, KXWindow*, KXWindow**, unsigned int*);
++extern "C" int XFetchName(_XDisplay*, KXWindow, char**);
++extern "C" int XFree(void*);
++extern "C" int XRaiseWindow(_XDisplay*, KXWindow);
++extern "C" int XMapRaised(_XDisplay*, KXWindow);
++extern "C" int XUnmapWindow(_XDisplay*, KXWindow);
++extern "C" int XSync(_XDisplay*, int);
++/* Kindle patch: keep our window above other *application* windows (names
++ * starting "L:A_", e.g. the home screen, which raises itself to show "Opening").
++ * The Kindle window manager ignores plain restack requests, but puts a freshly
++ * mapped window on top, so escalate: raise first, then unmap + map again.
++ * At most one attempt every 2 s; never touches system layers. */
++static void KindleKeepOnTop(_XDisplay* dpy, KXWindow xw) {
++	static Bit32u last_try = 0;
++	static int tries = 0;
++	KXWindow r2, root, parent, *kids = 0; int x, y; unsigned int w, h, b, d, n = 0;
++	if (!XGetGeometry(dpy, xw, &r2, &x, &y, &w, &h, &b, &d)) return;
++	if (!XQueryTree(dpy, r2, &root, &parent, &kids, &n) || !kids) return;
++	int me = -1, topapp = -1;
++	for (unsigned int i = 0; i < n; i++) {           /* bottom -> top order */
++		if (kids[i] == xw) { me = (int)i; continue; }
++		char* name = 0;
++		if (XFetchName(dpy, kids[i], &name) && name) {
++			if (!strncmp(name, "L:A_", 4)) topapp = (int)i;
++			XFree(name);
++		}
++	}
++	KXWindow above = (topapp >= 0) ? kids[topapp] : 0;
++	XFree(kids);
++	if (me < 0) return;
++	if (topapp < me) { if (tries) fprintf(stderr, "kindle: window is on top\n"); tries = 0; return; }
++	Bit32u now = SDL_GetTicks();
++	if (tries && now - last_try < (tries > 5 ? 30000u : 2000u)) return;
++	last_try = now;
++	if (tries == 0) {
++		fprintf(stderr, "kindle: 0x%lx is above us, raising\n", (unsigned long)above);
++		XRaiseWindow(dpy, xw);
++	} else {
++		fprintf(stderr, "kindle: still below 0x%lx, remapping (try %d)\n", (unsigned long)above, tries);
++		XUnmapWindow(dpy, xw);
++		XSync(dpy, 0);
++		XMapRaised(dpy, xw);
++	}
++	XFlush(dpy);
++	if (tries < 1000) tries++;
++}
++
++static bool KindleXWindow(_XDisplay* &dpy, KXWindow &xw) {
++	static void* h = dlopen("libSDL2-2.0.so.0", RTLD_NOW | RTLD_NOLOAD);
++	typedef void* (*GWFF)(Uint32); typedef int (*GWI)(void*, void*); typedef void (*GV)(Uint8*);
++	static GWFF gwf = h ? (GWFF)dlsym(h, "SDL_GetWindowFromID") : 0;
++	static GWI gwi = h ? (GWI)dlsym(h, "SDL_GetWindowWMInfo") : 0;
++	static GV gv = h ? (GV)dlsym(h, "SDL_GetVersion") : 0;
++	if (!gwf || !gwi || !gv) return false;
++	void* win = 0;
++	for (Uint32 id = 1; id < 8 && !win; id++) win = gwf(id);
++	if (!win) return false;
++	union { unsigned char raw[512]; void* align; } info; memset(&info, 0, sizeof(info));
++	gv(info.raw);
++	if (!gwi(win, info.raw)) return false;
++	int subsystem; memcpy(&subsystem, info.raw + 4, sizeof(int));
++	if (subsystem != 2 /* SDL_SYSWM_X11 */) return false;
++	memcpy(&dpy, info.raw + 8, sizeof(dpy));
++	memcpy(&xw, info.raw + 8 + sizeof(void*), sizeof(xw));
++	return dpy != 0 && xw != 0;
++}
++
++/* Kindle patch: the Kindle window manager keeps our window at its requested
++ * 640x480, so grow it to cover the whole screen (sdl12-compat then scales the
++ * picture, and the touch code maps taps back). Checked twice a second. */
++static void KindleFillScreen() {
++	static int enabled = -1;
++	if (enabled < 0) enabled = getenv("DOSBOX_FILLSCREEN") ? 1 : 0;
++	if (!enabled) return;
++	static Bit32u last = 0;
++	Bit32u now = SDL_GetTicks();
++	if (now - last < 500) return;
++	last = now;
++	_XDisplay* dpy; KXWindow xw;
++	if (!KindleXWindow(dpy, xw)) return;
++	KindleKeepOnTop(dpy, xw);
++	KXWindow root, r2; int x, y; unsigned int w, h, b, d, rw, rh;
++	if (!XGetGeometry(dpy, xw, &root, &x, &y, &w, &h, &b, &d)) return;
++	if (!XGetGeometry(dpy, root, &r2, &x, &y, &rw, &rh, &b, &d)) return;
++	if (w != rw || h != rh) {
++		if (getenv("DOSBOX_TOUCHDEBUG")) fprintf(stderr, "fillscreen %ux%u -> %ux%u\n", w, h, rw, rh);
++		XMoveResizeWindow(dpy, xw, 0, 0, rw, rh);
++		XFlush(dpy);
++	}
++}
++
++static bool TouchPos(float &fx, float &fy) {
++	/* Ask the X server where the pointer is relative to our window, and how big
++	 * the window really is (the Kindle window manager resizes it). */
++	static void* h = dlopen("libSDL2-2.0.so.0", RTLD_NOW | RTLD_NOLOAD);
++	typedef void* (*GKF)(void); typedef int (*GWI)(void*, void*); typedef void (*GV)(Uint8*);
++	static GKF gkf = h ? (GKF)dlsym(h, "SDL_GetKeyboardFocus") : 0;
++	static GKF gmf = h ? (GKF)dlsym(h, "SDL_GetMouseFocus") : 0;
++	static GWI gwi = h ? (GWI)dlsym(h, "SDL_GetWindowWMInfo") : 0;
++	static GV gv = h ? (GV)dlsym(h, "SDL_GetVersion") : 0;
++	if (!gwi || !gv || !gmf || !gkf) return false;
++	void* win = gmf(); if (!win) win = gkf(); if (!win) return false;
++	union { unsigned char raw[512]; void* align; } info; memset(&info, 0, sizeof(info));
++	gv(info.raw);                                   /* SDL_version at offset 0 */
++	if (!gwi(win, info.raw)) return false;
++	int subsystem; memcpy(&subsystem, info.raw + 4, sizeof(int));
++	if (subsystem != 2 /* SDL_SYSWM_X11 */) return false;
++	_XDisplay* dpy; KXWindow xw;
++	memcpy(&dpy, info.raw + 8, sizeof(dpy));
++	memcpy(&xw, info.raw + 8 + sizeof(void*), sizeof(xw));
++	KXWindow r, c; int rx, ry, mx, my; unsigned int mask;
++	if (!XQueryPointer(dpy, xw, &r, &c, &rx, &ry, &mx, &my, &mask)) return false;
++	int gx, gy; unsigned int gw, gh, gb, gd;
++	if (!XGetGeometry(dpy, xw, &r, &gx, &gy, &gw, &gh, &gb, &gd)) return false;
++	int W = (int)gw, H = (int)gh;
++	float lw = sdl.clip.w, lh = sdl.clip.h;
++	if (W <= 0 || H <= 0 || lw <= 0 || lh <= 0) return false;
++	float s = (float)W / lw < (float)H / lh ? (float)W / lw : (float)H / lh;
++	float ox = (W - lw * s) / 2, oy = (H - lh * s) / 2;
++	fx = (mx - ox) / (lw * s - 1); fy = (my - oy) / (lh * s - 1);
++	if (getenv("DOSBOX_TOUCHDEBUG")) fprintf(stderr, "touch raw %d,%d win %dx%d -> %.3f,%.3f\n", mx, my, W, H, fx, fy);
++	return true;
++}
++static bool TouchMode() { static int t = -1; if (t < 0) t = getenv("DOSBOX_TOUCH") ? 1 : 0; return t == 1; }
++
+ static void HandleMouseMotion(SDL_MouseMotionEvent * motion) {
++	if (TouchMode()) {
++		float fx, fy;
++		if (!TouchPos(fx, fy)) { fx = (float)(motion->x-sdl.clip.x)/(sdl.clip.w-1); fy = (float)(motion->y-sdl.clip.y)/(sdl.clip.h-1); }
++		KindleRotateTouch(fx, fy);
++		Mouse_TouchMove(fx, fy);
++		return;
++	}
+ 	if (sdl.mouse.locked || !sdl.mouse.autoenable)
+ 		Mouse_CursorMoved((float)motion->xrel*sdl.mouse.sensitivity/100.0f,
+ 						  (float)motion->yrel*sdl.mouse.sensitivity/100.0f,
+@@ -1381,6 +1615,17 @@
+ }
+ 
+ static void HandleMouseButton(SDL_MouseButtonEvent * button) {
++	if (getenv("DOSBOX_TOUCHDEBUG")) fprintf(stderr,"btn %d,%d state %d clip %d,%d %dx%d\n",button->x,button->y,button->state,sdl.clip.x,sdl.clip.y,sdl.clip.w,sdl.clip.h);
++	if (TouchMode()) {
++		if (button->button == SDL_BUTTON_LEFT || button->button == SDL_BUTTON_RIGHT) {
++			float fx, fy;
++			if (!TouchPos(fx, fy)) { fx = (float)(button->x-sdl.clip.x)/(sdl.clip.w-1); fy = (float)(button->y-sdl.clip.y)/(sdl.clip.h-1); }
++			KindleRotateTouch(fx, fy);
++			Mouse_TouchMove(fx, fy);
++			Mouse_TouchButton(button->button == SDL_BUTTON_LEFT ? 0 : 1, button->state == SDL_PRESSED);
++		}
++		return;
++	}
+ 	switch (button->state) {
+ 	case SDL_PRESSED:
+ 		if (sdl.mouse.requestlock && !sdl.mouse.locked) {
+@@ -1440,6 +1685,7 @@
+ #endif
+ 
+ void GFX_Events() {
++	KindleFillScreen();
+ 	//Don't poll too often. This can be heavy on the OS, especially Macs.
+ 	//In idle mode 3000-4000 polls are done per second without this check.
+ 	//Macs, with this code,  max 250 polls per second. (non-macs unused default max 500)
+diff --color -ruN a/src/ints/mouse.cpp b/src/ints/mouse.cpp
+--- a/src/ints/mouse.cpp	2019-05-02 19:01:15
++++ b/src/ints/mouse.cpp	2026-11-30 19:49:45
+@@ -19,6 +19,8 @@
+ /* $Id: mouse.cpp,v 1.80 2009-06-16 19:00:26 qbix79 Exp $ */
+ 
+ #include <string.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include <math.h>
+ 
+ 
+@@ -29,6 +31,7 @@
+ #include "cpu.h"
+ #include "mouse.h"
+ #include "pic.h"
++#include "timer.h"
+ #include "inout.h"
+ #include "int10.h"
+ #include "bios.h"
+@@ -40,6 +43,28 @@
+ static Bitu call_ps2;
+ static RealPt ps2_callback;
+ static Bit16s oldmouseX, oldmouseY;
++
++/* ---- Kindle touch patch: absolute touch -> exact PS/2 relative packets ----
++ * Each tap first slams the guest cursor into the top-left corner (guest OS
++ * clamps it there), then moves it to the exact target, in packets of at most
++ * +-200 so nothing overflows. Button changes are queued after the movement so
++ * a click always lands where the finger is. Needs guest acceleration off
++ * (Windows: [windows] MouseSpeed=0). */
++#include <deque>
++struct TouchPkt { Bit8u btn; Bit16s dx, dy; };
++static std::deque<TouchPkt> touchq;
++static Bit8u touch_btn = 0;
++static bool touch_active = false;
++static int touch_x = 0, touch_y = 0;   /* where we believe the guest cursor is */
++static void Touch_PushMove(int dx, int dy) {
++	while (dx || dy) {
++		int sx = dx > 200 ? 200 : (dx < -200 ? -200 : dx);
++		int sy = dy > 200 ? 200 : (dy < -200 ? -200 : dy);
++		TouchPkt p; p.btn = touch_btn; p.dx = (Bit16s)sx; p.dy = (Bit16s)sy;
++		touchq.push_back(p);
++		dx -= sx; dy -= sy;
++	}
++}
+ // forward
+ void WriteMouseIntVector(void);
+ 
+@@ -993,6 +1018,7 @@
+ 		mouse.events--;
+ 		/* Check for an active Interrupt Handler that will get called */
+ 		if (mouse.sub_mask & mouse.event_queue[mouse.events].type) {
++			if (touch_active && getenv("DOSBOX_TOUCHDEBUG")) fprintf(stderr, "int33 user handler event %d\n", mouse.event_queue[mouse.events].type);
+ 			reg_ax=mouse.event_queue[mouse.events].type;
+ 			reg_bx=mouse.event_queue[mouse.events].buttons;
+ 			reg_cx=POS_X;
+@@ -1005,10 +1031,24 @@
+ 			reg_ip = mouse.sub_ofs;
+ 			if(mouse.in_UIR) LOG(LOG_MOUSE,LOG_ERROR)("Already in UIR!");
+ 			mouse.in_UIR = true;
++		} else if (useps2callback && !touchq.empty()) {
++			/* Kindle touch patch: send one queued packet */
++			TouchPkt p = touchq.front(); touchq.pop_front();
++			if (getenv("DOSBOX_TOUCHDEBUG")) fprintf(stderr, "pkt btn %d d %d,%d left %d\n", p.btn, p.dx, p.dy, (int)touchq.size());
++			CPU_Push16(RealSeg(CALLBACK_RealPointer(int74_ret_callback)));
++			CPU_Push16(RealOff(CALLBACK_RealPointer(int74_ret_callback)));
++			Bit16s saveX = oldmouseX, saveY = oldmouseY;
++			oldmouseX = 0; oldmouseY = 0;
++			DoPS2Callback(p.btn, p.dx, p.dy); /* ydiff = 0 - dy: PS/2 up is positive */
++			oldmouseX = saveX; oldmouseY = saveY;
++			if (!touchq.empty()) Mouse_AddEvent(MOUSE_HAS_MOVED);
+ 		} else if (useps2callback) {
+ 			CPU_Push16(RealSeg(CALLBACK_RealPointer(int74_ret_callback)));
+ 			CPU_Push16(RealOff(CALLBACK_RealPointer(int74_ret_callback)));
+-			DoPS2Callback(mouse.event_queue[mouse.events].buttons, POS_X, POS_Y);
++			/* Kindle touch patch: with touch input, report the current button
++			 * state rather than a possibly stale per-event snapshot */
++			if (touch_active && getenv("DOSBOX_TOUCHDEBUG")) fprintf(stderr, "normal ps2 pkt btn %d\n", touch_btn);
++			DoPS2Callback(touch_active ? touch_btn : mouse.event_queue[mouse.events].buttons, POS_X, POS_Y);
+ 		} else {
+ 			SegSet16(cs, RealSeg(CALLBACK_RealPointer(int74_ret_callback)));
+ 			reg_ip = RealOff(CALLBACK_RealPointer(int74_ret_callback));
+@@ -1098,4 +1138,50 @@
+ 	Mouse_ResetHardware();
+ 	Mouse_Reset();
+ 	Mouse_SetSensitivity(50,50,50);
++}
++
++/* ---- Kindle touch patch: public entry points (called from sdlmain.cpp) ---- */
++void Mouse_TouchMove(float fx, float fy) {
++	touch_active = true;
++	if (getenv("DOSBOX_TOUCHDEBUG")) fprintf(stderr, "TouchMove %.3f,%.3f ps2cb %d btn %d mode %dx%d\n", fx, fy, (int)useps2callback, touch_btn, (int)CurMode->swidth, (int)CurMode->sheight);
++	if (fx < 0) fx = 0; if (fx > 1) fx = 1;
++	if (fy < 0) fy = 0; if (fy > 1) fy = 1;
++	if (!useps2callback) {           /* DOS programs using INT 33h: absolute */
++		Mouse_CursorMoved(0, 0, fx, fy, false);
++		return;
++	}
++	int w = CurMode->swidth  ? CurMode->swidth  : 640;
++	int h = CurMode->sheight ? CurMode->sheight : 480;
++	int tx = (int)(fx * (w - 1) + 0.5f);
++	int ty = (int)(fy * (h - 1) + 0.5f);
++	/* Resync (slam into the top-left corner, where the guest clamps the cursor)
++	 * only when the finger is up and: first touch, video mode changed, or no
++	 * touch for 3 s. Quick successive taps move directly, so double-clicks work. */
++	static int last_w = 0, last_h = 0;
++	static Bit32u last_tick = 0;
++	Bit32u now = GetTicks();
++	if (touch_btn == 0 && (last_w != w || last_h != h || now - last_tick > 3000)) {
++		Touch_PushMove(-2 * w, -2 * h);
++		touch_x = 0; touch_y = 0;
++		last_w = w; last_h = h;
++	}
++	last_tick = now;
++	Touch_PushMove(tx - touch_x, ty - touch_y);
++	touch_x = tx; touch_y = ty;
++	if (!touchq.empty()) Mouse_AddEvent(MOUSE_HAS_MOVED);
++}
++
++void Mouse_TouchButton(Bit8u button, bool pressed) {
++	touch_active = true;
++	if (getenv("DOSBOX_TOUCHDEBUG")) fprintf(stderr, "TouchButton %d %d\n", button, (int)pressed);
++	if (!useps2callback) {
++		if (pressed) Mouse_ButtonPressed(button); else Mouse_ButtonReleased(button);
++		return;
++	}
++	Bit8u bit = 1 << button;
++	if (pressed) touch_btn |= bit; else touch_btn &= ~bit;
++	mouse.buttons = touch_btn;
++	TouchPkt p; p.btn = touch_btn; p.dx = 0; p.dy = 0;
++	touchq.push_back(p);
++	Mouse_AddEvent(pressed ? MOUSE_LEFT_PRESSED : MOUSE_LEFT_RELEASED);
+ }

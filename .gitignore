@@ -1,0 +1,9 @@
+# build output and your own Windows files - never commit these
+dist/
+*.img
+*.IMG
+*.ima
+*.IMA
+c/
+*.raw
+.DS_Store

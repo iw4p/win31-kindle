@@ -1,0 +1,186 @@
+diff --color -ruN a/src/video/x11/SDL_x11events.c b/src/video/x11/SDL_x11events.c
+--- a/src/video/x11/SDL_x11events.c	2023-11-02 18:03:38
++++ b/src/video/x11/SDL_x11events.c	2026-11-30 19:49:46
+@@ -1339,6 +1339,7 @@
+ #ifdef DEBUG_XEVENTS
+         printf("window %p: Expose (count = %d)\n", data, xevent->xexpose.count);
+ #endif
++        data->gray_force = SDL_TRUE; /* Kindle patch */
+         SDL_SendWindowEvent(data->window, SDL_WINDOWEVENT_EXPOSED, 0, 0);
+     } break;
+ 
+diff --color -ruN a/src/video/x11/SDL_x11framebuffer.c b/src/video/x11/SDL_x11framebuffer.c
+--- a/src/video/x11/SDL_x11framebuffer.c	2023-11-02 18:03:38
++++ b/src/video/x11/SDL_x11framebuffer.c	2026-11-30 19:49:46
+@@ -81,6 +81,39 @@
+     /* Calculate pitch */
+     *pitch = (((w * SDL_BYTESPERPIXEL(*format)) + 3) & ~3);
+ 
++    /* Kindle patch: 8-bit gray visual. SDL draws RGB888 into gray_rgb; the
++     * XImage holds the 8-bit gray copy last sent to the server. */
++    data->gray = ((vinfo.class == StaticGray || vinfo.class == GrayScale) && vinfo.depth == 8);
++    if (data->gray) {
++        XColor c0, c255;
++        char *graybits;
++        data->gray_rgb = (Uint8 *)SDL_malloc((size_t)h * (*pitch));
++        graybits = (char *)SDL_calloc(1, (size_t)w * h);
++        if (!data->gray_rgb || !graybits) {
++            SDL_free(data->gray_rgb); data->gray_rgb = NULL;
++            SDL_free(graybits);
++            return SDL_OutOfMemory();
++        }
++        data->ximage = X11_XCreateImage(display, data->visual, 8, ZPixmap, 0,
++                                        graybits, w, h, 8, w);
++        if (!data->ximage) {
++            SDL_free(data->gray_rgb); data->gray_rgb = NULL;
++            SDL_free(graybits);
++            return SDL_SetError("Couldn't create gray XImage");
++        }
++        /* Which way round is the gray ramp? */
++        data->gray_invert = SDL_FALSE;
++        c0.pixel = 0; c255.pixel = 255;
++        if (data->colormap) {
++            X11_XQueryColor(display, data->colormap, &c0);
++            X11_XQueryColor(display, data->colormap, &c255);
++            if (c0.green > c255.green) data->gray_invert = SDL_TRUE;
++        }
++        data->gray_force = SDL_TRUE;
++        *pixels = data->gray_rgb;
++        return 0;
++    }
++
+     /* Create the actual image */
+ #ifndef NO_SHARED_MEMORY
+     if (have_mitshm(display)) {
+@@ -153,6 +186,55 @@
+ 
+     SDL_GetWindowSizeInPixels(window, &window_w, &window_h);
+ 
++    /* Kindle patch: convert to gray, send only the bounding box of pixels that
++     * actually changed, so the e-ink panel refreshes as little as possible. */
++    if (data->gray && data->ximage && data->gray_rgb) {
++        const int iw = data->ximage->width, ih = data->ximage->height;
++        const int rgbpitch = (((iw * 4) + 3) & ~3);
++        int minx = iw, miny = ih, maxx = -1, maxy = -1;
++        SDL_bool force = data->gray_force;
++        Uint8 *gbits = (Uint8 *)data->ximage->data;
++        const int gbpl = data->ximage->bytes_per_line;
++        for (i = 0; i < numrects; ++i) {
++            int xx, yy, x0 = rects[i].x, y0 = rects[i].y;
++            int x1 = x0 + rects[i].w, y1 = y0 + rects[i].h;
++            if (force) { x0 = 0; y0 = 0; x1 = iw; y1 = ih; }
++            if (x0 < 0) x0 = 0;
++            if (y0 < 0) y0 = 0;
++            if (x1 > iw) x1 = iw;
++            if (y1 > ih) y1 = ih;
++            for (yy = y0; yy < y1; ++yy) {
++                const Uint32 *src = (const Uint32 *)(data->gray_rgb + (size_t)yy * rgbpitch) + x0;
++                Uint8 *dst = gbits + (size_t)yy * gbpl + x0;
++                int rowmin = -1, rowmax = -1;
++                for (xx = x0; xx < x1; ++xx, ++src, ++dst) {
++                    const Uint32 p = *src;
++                    Uint8 g = (Uint8)((((p >> 16) & 0xff) * 77 + ((p >> 8) & 0xff) * 150 + (p & 0xff) * 29) >> 8);
++                    if (data->gray_invert) g = 255 - g;
++                    if (*dst != g || force) {
++                        *dst = g;
++                        if (rowmin < 0) rowmin = xx;
++                        rowmax = xx;
++                    }
++                }
++                if (rowmin >= 0) {
++                    if (rowmin < minx) minx = rowmin;
++                    if (rowmax > maxx) maxx = rowmax;
++                    if (yy < miny) miny = yy;
++                    if (yy > maxy) maxy = yy;
++                }
++            }
++            if (force) break;
++        }
++        data->gray_force = SDL_FALSE;
++        if (maxx >= minx && maxy >= miny) {
++            X11_XPutImage(display, data->xwindow, data->gc, data->ximage,
++                          minx, miny, minx, miny, maxx - minx + 1, maxy - miny + 1);
++            X11_XSync(display, False);
++        }
++        return 0;
++    }
++
+ #ifndef NO_SHARED_MEMORY
+     if (data->use_mitshm) {
+         for (i = 0; i < numrects; ++i) {
+@@ -233,6 +315,10 @@
+ 
+     display = data->videodata->display;
+ 
++    if (data->gray_rgb) { /* Kindle patch */
++        SDL_free(data->gray_rgb);
++        data->gray_rgb = NULL;
++    }
+     if (data->ximage) {
+         XDestroyImage(data->ximage);
+ 
+diff --color -ruN a/src/video/x11/SDL_x11modes.c b/src/video/x11/SDL_x11modes.c
+--- a/src/video/x11/SDL_x11modes.c	2023-11-02 18:03:38
++++ b/src/video/x11/SDL_x11modes.c	2026-11-30 19:49:46
+@@ -62,11 +62,22 @@
+     }
+ 
+     depth = DefaultDepth(display, screen);
++    /* Kindle patch: if the server's default visual is 8-bit gray, use it */
++    {
++        Visual *dv = DefaultVisual(display, screen);
++        if (depth == 8 && dv && (dv->class == StaticGray || dv->class == GrayScale) &&
++            X11_XMatchVisualInfo(display, screen, depth, dv->class, vinfo)) {
++            return 0;
++        }
++    }
+     if ((X11_UseDirectColorVisuals() &&
+          X11_XMatchVisualInfo(display, screen, depth, DirectColor, vinfo)) ||
+         X11_XMatchVisualInfo(display, screen, depth, TrueColor, vinfo) ||
+         X11_XMatchVisualInfo(display, screen, depth, PseudoColor, vinfo) ||
+-        X11_XMatchVisualInfo(display, screen, depth, StaticColor, vinfo)) {
++        X11_XMatchVisualInfo(display, screen, depth, StaticColor, vinfo) ||
++        /* Kindle patch: e-ink X servers are 8-bit StaticGray/GrayScale only */
++        X11_XMatchVisualInfo(display, screen, depth, StaticGray, vinfo) ||
++        X11_XMatchVisualInfo(display, screen, depth, GrayScale, vinfo)) {
+         return 0;
+     }
+     return -1;
+@@ -89,6 +100,11 @@
+ 
+ Uint32 X11_GetPixelFormatFromVisualInfo(Display *display, XVisualInfo *vinfo)
+ {
++    /* Kindle patch: 8-bit gray visual. SDL works in RGB888; the framebuffer
++     * code converts to 8-bit gray when pushing pixels to the X server. */
++    if ((vinfo->class == StaticGray || vinfo->class == GrayScale) && vinfo->depth == 8) {
++        return SDL_PIXELFORMAT_RGB888;
++    }
+     if (vinfo->class == DirectColor || vinfo->class == TrueColor) {
+         int bpp;
+         Uint32 Rmask, Gmask, Bmask, Amask;
+diff --color -ruN a/src/video/x11/SDL_x11sym.h b/src/video/x11/SDL_x11sym.h
+--- a/src/video/x11/SDL_x11sym.h	2023-11-02 18:03:38
++++ b/src/video/x11/SDL_x11sym.h	2026-11-30 19:49:46
+@@ -101,6 +101,7 @@
+ SDL_X11_SYM(int,XPutImage,(Display* a,Drawable b,GC c,XImage* d,int e,int f,int g,int h,unsigned int i,unsigned int j),(a,b,c,d,e,f,g,h,i,j),return)
+ SDL_X11_SYM(int,XQueryKeymap,(Display* a,char *b),(a,b),return)
+ SDL_X11_SYM(Bool,XQueryPointer,(Display* a,Window b,Window* c,Window* d,int* e,int* f,int* g,int* h,unsigned int* i),(a,b,c,d,e,f,g,h,i),return)
++SDL_X11_SYM(int,XQueryColor,(Display* a,Colormap b,XColor* c),(a,b,c),return) /* Kindle patch */
+ SDL_X11_SYM(int,XRaiseWindow,(Display* a,Window b),(a,b),return)
+ SDL_X11_SYM(int,XReparentWindow,(Display* a,Window b,Window c,int d,int e),(a,b,c,d,e),return)
+ SDL_X11_SYM(int,XResetScreenSaver,(Display* a),(a),return)
+diff --color -ruN a/src/video/x11/SDL_x11window.h b/src/video/x11/SDL_x11window.h
+--- a/src/video/x11/SDL_x11window.h	2023-11-02 18:03:38
++++ b/src/video/x11/SDL_x11window.h	2026-11-30 19:49:46
+@@ -52,6 +52,11 @@
+     XShmSegmentInfo shminfo;
+ #endif
+     XImage *ximage;
++    /* Kindle patch: gray framebuffer emulation */
++    SDL_bool gray;          /* window visual is 8-bit gray */
++    SDL_bool gray_force;    /* push everything on next update (new/exposed) */
++    SDL_bool gray_invert;   /* pixel 0 is white on this server */
++    Uint8 *gray_rgb;        /* RGB888 buffer SDL draws into */
+     GC gc;
+     XIC ic;
+     SDL_bool created;
