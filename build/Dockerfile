@@ -54,13 +54,11 @@ RUN set -e; O=/out/win31; mkdir -p $O/bin $O/lib $O/share/X11/locale $O/licenses
     cd /usr/share/X11/locale && cp -R locale.dir locale.alias compose.dir C en_US.UTF-8 $O/share/X11/locale/; \
     cp /src/dosbox-0.74-3/COPYING $O/licenses/DOSBox-COPYING; \
     cp /src/SDL2-2.28.5/LICENSE.txt $O/licenses/SDL2-LICENSE.txt; \
-    for f in $O/lib/*; do \
-      src=$(ls /usr/lib/$(basename $f) /lib/$(basename $f) 2>/dev/null | head -1); [ -n "$src" ] || continue; \
-      pkg=$(apk info -q -W "$src" 2>/dev/null | sed -n 's/.* is owned by \(.*\)-[0-9][^-]*-r[0-9]*$/\1/p' | head -1); \
-      [ -n "$pkg" ] && [ -d /usr/share/licenses/$pkg ] && mkdir -p $O/licenses/$pkg && cp -R /usr/share/licenses/$pkg/. $O/licenses/$pkg/ || true; \
-    done; \
-    apk info -v 2>/dev/null | sort > $O/licenses/alpine-3.20-packages.txt; \
-    ls -la $O/lib $O/licenses
+    apk info -v 2>/dev/null | sort > $O/licenses/alpine-3.20-packages.txt
+
+# License notices of every bundled library (fetched from matching upstream releases)
+COPY build/collect-licenses.sh /collect-licenses.sh
+RUN sh /collect-licenses.sh /out/win31/licenses && find /out/win31/licenses -type f | sort
 
 FROM scratch AS export
 COPY --from=build /out/ /

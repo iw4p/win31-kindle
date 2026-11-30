@@ -4,12 +4,11 @@ Windows 3.1 running in DOSBox on a jailbroken **Kindle 11th gen (2024)**:
 full screen, landscape, on the e-ink display, and you click by tapping the
 screen. You launch it from the Kindle library like a book.
 
-<!-- TODO: photo of the Kindle in landscape running Windows 3.1 -->
-
-![Windows 3.1 on the Kindle's e-ink screen (framebuffer capture, portrait build)](assets/kindle-portrait-framebuffer.png)
-
-*Above: a capture read straight from the Kindle's framebuffer. The current
-build runs in landscape by default.*
+<p align="center">
+  <img src="assets/demo.gif" width="320" alt="Tapping the Windows 3.1 book in the Kindle library, then using Program Manager, Notepad and Calendar by touch">
+  &nbsp;
+  <img src="assets/kindle-landscape.jpg" width="420" alt="A Kindle in landscape showing the Windows 3.1 startup screen on e-ink">
+</p>
 
 This repo does **not** contain Windows. You bring your own Windows 3.1 setup
 floppy images, and a script installs them unattended.
@@ -45,6 +44,8 @@ Settings are in `/mnt/us/win31/start.sh`: `DOSBOX_ROTATE=cw` (landscape,
 turn the Kindle left), `ccw` (turn it right), or remove the line for portrait.
 
 ## How it works
+
+<img src="assets/kindle-portrait-framebuffer.png" width="320" align="right" alt="Program Manager on the Kindle, captured from the framebuffer (early portrait build)">
 
 Nothing on the Kindle's root filesystem is touched. Everything lives in
 `/mnt/us/win31`: a DOSBox binary, the musl dynamic loader, and every library it
@@ -110,6 +111,7 @@ dosbox-staging and Xvfb, then applies the Kindle tweaks to `WIN.INI` and
 | `patches/dosbox-0.74-3-kindle.patch` | touch input, window title, fill-screen, keep-on-top, rotation |
 | `patches/sdl2-2.28.5-kindle-gray.patch` | 8-bit gray X11 framebuffer for SDL2 |
 | `build/Dockerfile` | reproducible armv7/musl build from the official source tarballs (checksums pinned) |
+| `build/collect-licenses.sh` | copies the license notice of every bundled library into the build |
 | `kindle/win31/` | `start.sh`, `stop.sh`, `dosbox.conf` installed to `/mnt/us/win31` |
 | `kindle/documents/Windows 3.1.sh` | the library launcher (a "scriptlet" with an embedded cover) |
 | `tools/` | Windows installer, deploy and screen-capture scripts |
